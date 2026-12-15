@@ -822,12 +822,67 @@ def wait_for_server_running(sb, identifier: str, timeout: int = 180) -> bool:
     return False
 
 
+# ====================== 状态检测：仅在服务器停止时才启动 ======================
+# 如果希望"读不到状态时也尝试启动"，改为 True
+START_WHEN_STATE_UNKNOWN = False
+
+
+def get_server_state(sb, identifier: str, retries: int = 3) -> Optional[str]:
+    """读取服务器当前状态（小写字符串）；多次重试仍读不到则返回 None"""
+    for i in range(retries):
+        status = api_server_status(sb, identifier)
+        if status:
+            return str(status).lower()
+        if i < retries - 1:
+            time.sleep(3)
+    return None
+
+
+def needs_start(sb, identifier: str) -> bool:
+    """
+    True  = 服务器已停止，需要启动
+    False = 服务器运行中（或状态未知且 START_WHEN_STATE_UNKNOWN 为 False），无需操作
+    """
+    safe_id = mask_server_id(identifier)
+    state = get_server_state(sb, identifier)
+
+    if state is None:
+        if START_WHEN_STATE_UNKNOWN:
+            log(f"无法获取服务器状态，按配置尝试启动: {safe_id}", "WARN")
+            return True
+        log(f"无法获取服务器状态，本次跳过: {safe_id}", "WARN")
+        return False
+
+    log(f"服务器 {safe_id} 当前状态: {state}")
+
+    if 'running' in state:
+        log(f"✅ 服务器运行中，无需操作: {safe_id}")
+        return False
+
+    # 正在启动/停止的过渡状态：先等一会儿，避免重复触发
+    if any(k in state for k in ('starting', 'stopping')):
+        log(f"服务器处于过渡状态（{state}），最多等待 90s: {safe_id}")
+        end = time.time() + 90
+        while time.time() < end:
+            time.sleep(10)
+            s = get_server_state(sb, identifier, retries=1)
+            if s and 'running' in s:
+                log(f"✅ 服务器已恢复运行，无需操作: {safe_id}")
+                return False
+            if s and not any(k in s for k in ('starting', 'stopping')):
+                state = s
+                break
+
+    log(f"⚠️ 检测到服务器已停止（{state}），准备启动: {safe_id}", "WARN")
+    return True
+
+
 # ====================== 重启服务器 ======================
 def restart_server(sb, identifier: str) -> bool:
     console_url = CONSOLE_URL_TEMPLATE.format(identifier=identifier)
     safe_id = mask_server_id(identifier)
     log(f"{'─'*40}")
-    log(f"重启服务器: {safe_id}")
+    log(f"启动服务器: {safe_id}")
     log(f"{'─'*40}")
 
     # Step 1: 导航
@@ -952,7 +1007,13 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                 send_tg_photo(tg_token, tg_chat, screenshot,
                               f"❌ 未找到服务器\n账号: {email}\n\nWispbyte Auto Restart")
                 return
+
+            started_count = 0
             for si, server_id in enumerate(servers, start=1):
+                # 先检测状态：运行中就直接跳过，不进控制台、不点任何按钮、不发通知
+                if not needs_start(sb, server_id):
+                    continue
+
                 console_url = CONSOLE_URL_TEMPLATE.format(identifier=server_id)
                 sb.get(console_url)
                 time.sleep(5)
@@ -962,13 +1023,15 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     log(f"❌ 控制台连接错误，跳过: {mask_server_id(server_id)}")
                     screenshot = take_screenshot(sb, idx, f"console-error-{si}")
                     send_tg_photo(tg_token, tg_chat, screenshot,
-                                  f"⚠️ 控制台连接错误，跳过重启\n\n账号: {email}\n服务器: {server_id}\n\nWispbyte Auto Restart")
+                                  f"⚠️ 控制台连接错误，跳过启动\n\n账号: {email}\n服务器: {server_id}\n\nWispbyte Auto Restart")
                     continue
+
+                started_count += 1
                 success = restart_server(sb, server_id)
                 suffix = f"done-{si}" if len(servers) > 1 else "done"
                 screenshot = take_screenshot(sb, idx, suffix)
                 status_icon = "✅" if success else "❌"
-                status_text = "重启成功" if success else "重启失败"
+                status_text = "检测到已停止，启动成功" if success else "检测到已停止，启动失败"
                 caption = (
                     f"{status_icon} {status_text}\n\n"
                     f"账号: {email}\n"
@@ -976,6 +1039,9 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
+
+            if started_count == 0:
+                log(f"账号 {idx} 所有服务器均无需启动")
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
             screenshot = take_screenshot(sb, idx, "exception")
